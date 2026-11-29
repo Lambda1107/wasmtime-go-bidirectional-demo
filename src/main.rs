@@ -4,26 +4,22 @@
 //! Direction 2 (guest -> host): the guest calls the host's `host_log`
 //!   while `add` runs, passing a (ptr, len) pair into its linear memory.
 
-use wasmtime::*;
-use wasmtime_wasi::preview1::{self, WasiP1Ctx};
-use wasmtime_wasi::{I32Exit, WasiCtxBuilder};
-
 fn main() -> anyhow::Result<()> {
-    let engine = Engine::default();
+    let engine = wasmtime::Engine::default();
 
     // Linker: WASI preview1 (the TinyGo module imports fd_write,
     // proc_exit, random_get) plus our own host function.
     // Note: add_to_linker_sync takes a closure extracting &mut WasiP1Ctx
     // from the host state; here the host state IS the WasiP1Ctx.
-    let mut linker = Linker::new(&engine);
-    preview1::add_to_linker_sync(&mut linker, |cx| cx)?;
+    let mut linker = wasmtime::Linker::new(&engine);
+    wasmtime_wasi::preview1::add_to_linker_sync(&mut linker, |cx| cx)?;
 
     // env.host_log(ptr: i32, len: i32) — read the guest's string out of
     // its linear memory and print it.
     linker.func_wrap(
         "env",
         "host_log",
-        |mut caller: Caller<'_, WasiP1Ctx>, ptr: i32, len: i32| -> anyhow::Result<()> {
+        |mut caller: wasmtime::Caller<'_, wasmtime_wasi::preview1::WasiP1Ctx>, ptr: i32, len: i32| -> anyhow::Result<()> {
             let memory = caller
                 .get_export("memory")
                 .and_then(|e| e.into_memory())
@@ -37,15 +33,15 @@ fn main() -> anyhow::Result<()> {
 
     // Note: args() returns &mut Self (not a Result); build() returns the
     // preview2 WasiCtx — build_p1() is the one returning WasiP1Ctx.
-    let wasi: WasiP1Ctx = WasiCtxBuilder::new()
+    let wasi: wasmtime_wasi::preview1::WasiP1Ctx = wasmtime_wasi::WasiCtxBuilder::new()
         .args(&["demo.wasm"])
         .inherit_stdout()
         .inherit_stderr()
         .build_p1();
-    let mut store = Store::new(&engine, wasi);
+    let mut store = wasmtime::Store::new(&engine, wasi);
 
     let wasm_path = concat!(env!("CARGO_MANIFEST_DIR"), "/guest/demo.wasm");
-    let module = Module::from_file(&engine, wasm_path)?;
+    let module = wasmtime::Module::from_file(&engine, wasm_path)?;
     let instance = linker.instantiate(&mut store, &module)?;
 
     // Entry point: TinyGo 0.44 `-target=wasi` builds a *command* module,
@@ -61,7 +57,7 @@ fn main() -> anyhow::Result<()> {
     } else if let Some(start) = instance.get_export(&mut store, "_start") {
         match start.into_func().unwrap().call(&mut store, &[], &mut []) {
             Ok(()) => {}
-            Err(e) => match e.downcast_ref::<I32Exit>() {
+            Err(e) => match e.downcast_ref::<wasmtime_wasi::I32Exit>() {
                 Some(exit) if exit.0 == 0 => {}
                 _ => return Err(e),
             },
