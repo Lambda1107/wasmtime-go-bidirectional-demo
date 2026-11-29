@@ -1,0 +1,9 @@
+[package]
+name = "bidemo-host"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+wasmtime = "30"
+wasmtime-wasi = "30"
+anyhow = "1"
