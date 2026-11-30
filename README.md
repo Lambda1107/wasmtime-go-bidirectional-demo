@@ -55,7 +55,9 @@ cargo run     # 运行
 |---|---|
 | `guest/main.go` | Go guest：`//export add` + `//go:wasmimport env host_log` |
 | `guest/go.mod` | guest 的 Go module |
-| `src/main.rs` | Rust 宿主：wasmtime + wasmtime-wasi，定义 `host_log`、跑 `_start`、调 `add` |
+| `src/main.rs` | Rust 宿主入口：创建引擎和实例，调用 guest 的 `add` |
+| `src/host.rs` | 注册 WASI 和 `env.host_log` 宿主函数 |
+| `src/guest.rs` | 初始化 guest，处理 `_initialize`、`_start` 和正常退出 |
 | `Cargo.toml` | 宿主依赖：wasmtime 30、wasmtime-wasi 30、anyhow 1 |
 | `build.sh` | 一键构建（guest + host） |
 | `guest/demo.wasm` | 构建产物（不提交，`.gitignore` 已排除） |
