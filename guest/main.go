@@ -1,6 +1,9 @@
 package main
 
-import "unsafe"
+import (
+	"fmt"
+	"unsafe"
+)
 
 //go:wasmimport env host_log
 func hostLog(ptr uint32, len uint32)
@@ -18,7 +21,8 @@ func log(msg string) {
 
 //export add
 func add(a, b int32) int32 {
-	log("add called")
+	log("[guest called hostlog] add called")
+	fmt.Println("[guest called fmt.Print]")
 	return a + b
 }
 

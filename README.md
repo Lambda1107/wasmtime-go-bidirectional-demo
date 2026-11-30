@@ -32,6 +32,7 @@ Rust host (wasmtime)                  Go guest (TinyGo, demo.wasm)
 - Rust / cargo（stable）
 - Go 1.25.x
 - TinyGo 0.44.0（本机装在 `~/workspace/tools/tinygo`，用的是 `~/workspace/tools/go/bin/go`）
+- Binaryen（提供 `wasm-opt`，macOS 可用 `brew install binaryen`）
 
 ## 构建与运行
 
