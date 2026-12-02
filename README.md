@@ -1,4 +1,4 @@
-# wasmtime 双向调用最小示例：Rust 宿主 + Go（TinyGo）WASM
+# wasmtime 双向调用最小示例：Rust 宿主 + Rust WASM guest
 
 一个最小 demo，演示宿主和 WASM 模块之间的**双向调用**：
 
@@ -6,65 +6,89 @@
 2. **WASM → 宿主**：guest 在 `add` 内部调用宿主提供的 `host_log`，把字符串 `"add called"` 传回宿主打印。
 
 ```
-Rust host (wasmtime)                  Go guest (TinyGo, demo.wasm)
-┌──────────────────────┐              ┌──────────────────────┐
-│  linker.func_wrap    │  host_log    │  //go:wasmimport    │
-│  "env.host_log"  ◄───┼──────────────│  env host_log        │
-│                      │  (ptr, len)  │    ▲                 │
-│  instance.add(40, 2) │              │    │ log("add called")│
-│  ────────────────────┼────────────► │  //export add       │
-│  println! result     │   returns 42 │  return a + b        │
-└──────────────────────┘              └──────────────────────┘
+Rust host (wasmtime)                    Rust guest (wasm32-wasip1, demo.wasm)
+┌──────────────────────┐                ┌──────────────────────┐
+│  linker.func_wrap    │   host_log     │  extern "C"          │
+│  "env.host_log"  ◄───┼────────────────│  env host_log        │
+│                      │   (ptr, len)   │    ▲                 │
+│  instance.add(40, 2) │                │    │ log("add called")│
+│  ────────────────────┼──────────────► │  #[no_mangle] add    │
+│  println! result     │  returns 42    │  return a + b        │
+└──────────────────────┘                └──────────────────────┘
 ```
 
-## 为什么 guest 必须用 TinyGo
+## 一个 crate，两个目标
 
-标准 Go（`GOOS=wasip1`）只能编出 **WASI 命令模块**（带 `main` + `_start`，跑一次就退出），**不能导出函数给宿主调用**。TinyGo 支持 `//export`，能把 Go 函数导出成 WASM 导出项，宿主才能像调普通函数一样调它。
+host 和 guest 共用同一个 Cargo package，靠目标区分：
 
-实测（TinyGo 0.44.0 + Go 1.25.3）：
+| target | 编译目标 | 作用 |
+|---|---|---|
+| `src/lib.rs`（lib，`crate-type = ["cdylib"]`） | `wasm32-wasip1` | guest：导出 `add` 和 `_initialize`，导入 `env.host_log` |
+| `src/main.rs`（bin） | 宿主平台 | host：wasmtime 加载 `guest/demo.wasm`，调用 `add` |
 
-- `//export add`：导出成功，宿主可直接调用。
-- `//go:wasmimport env host_log`：可用，guest 可以 import 宿主函数。
-- 注意：`-target=wasi` 编出来的是**命令模块**，它导出的是 `_start` 而不是 reactor 的 `_initialize`。宿主会先调 `_start`（跑运行时初始化 + 空的 `main()`，随后以退出码 0 退出），再调 `add`。实测不调 `_start` 直接调 `add` 也能工作，但先调 `_start` 更符合 WASI 命令模块的约定。
+- guest 代码整体 `#[cfg(target_family = "wasm")]`；宿主构建时 lib 编成空 cdylib，不引用 wasm 导入。
+- 宿主依赖放在 `[target.'cfg(not(target_family = "wasm"))'.dependencies]`，wasm 构建不会编译 wasmtime。
+- guest 用独立的 `[profile.guest]`（`panic = "abort"`、LTO、`opt-level = "s"`），不影响宿主构建。
+
+guest 编出来的是 **WASI reactor**：
+
+- 导出 `add` 给宿主调用；
+- 导出 `_initialize`，宿主实例化后先调一次，之后才调 `add`；
+- 用 WASI preview1 的 `fd_write` 实现 `println!`（宿主 `inherit_stdout()`）；
+- 用 `#[link(wasm_import_module = "env")] extern "C"` 声明宿主函数 `host_log`。
+
+项目不再包含任何 Go/TinyGo 代码或工具链。
 
 ## 前置要求
 
 - Rust / cargo（stable）
-- Go 1.25.x
-- TinyGo 0.44.0（本机装在 `~/workspace/tools/tinygo`，用的是 `~/workspace/tools/go/bin/go`）
-- Binaryen（提供 `wasm-opt`，macOS 可用 `brew install binaryen`）
+- Rust 标准库的 `wasm32-wasip1` 目标：
+
+  ```bash
+  rustup target add wasm32-wasip1
+  ```
+
+  注意：Homebrew 安装的 rust 不带 rustup，无法用 `rustup target add` 添加交叉目标；需要用 rustup 管理的工具链，或为当前 rustc 安装匹配版本的 `rust-std-wasm32-wasip1` 组件。
 
 ## 构建与运行
 
 ```bash
-./build.sh    # TinyGo 编 guest -> guest/demo.wasm，再 cargo build 宿主
+./build.sh    # 编 guest -> guest/demo.wasm，再 cargo build 宿主
 cargo run     # 运行
+```
+
+`build.sh` 里的 guest 构建命令：
+
+```bash
+cargo build --lib --profile guest --target wasm32-wasip1
+cp target/wasm32-wasip1/guest/bidemo.wasm guest/demo.wasm
 ```
 
 期望输出：
 
 ```
 [guest -> host] add called
+[guest stdout] add called
 [host -> guest] add(40, 2) = 42
 ```
 
-第一行是方向 2（guest 调宿主），第二行是方向 1（宿主调 guest）。顺序上 `[guest -> host]` 先出现，因为 `add` 内部先调 `host_log` 再返回结果。
+前两行都发生在 `add` 内部：先调 `host_log`（方向 2），再 `println!` 写 stdout。第三行是 `add` 返回后宿主打印的结果（方向 1）。
 
 ## 文件说明
 
 | 文件 | 说明 |
 |---|---|
-| `guest/main.go` | Go guest：`//export add` + `//go:wasmimport env host_log` |
-| `guest/go.mod` | guest 的 Go module |
+| `src/lib.rs` | Rust guest：导出 `add`，导入 `env.host_log`，用 `println!` 写 stdout |
 | `src/main.rs` | Rust 宿主入口：创建引擎和实例，调用 guest 的 `add` |
 | `src/host.rs` | 注册 WASI 和 `env.host_log` 宿主函数 |
-| `src/guest.rs` | 初始化 guest，处理 `_initialize`、`_start` 和正常退出 |
-| `Cargo.toml` | 宿主依赖：wasmtime 30、wasmtime-wasi 30、anyhow 1 |
+| `src/init.rs` | 调用 reactor 的 `_initialize` 完成 guest 初始化 |
+| `Cargo.toml` | 同一个 package 的 lib/bin 配置、target-gated 依赖、guest profile |
 | `build.sh` | 一键构建（guest + host） |
 | `guest/demo.wasm` | 构建产物（不提交，`.gitignore` 已排除） |
 
 ## 关键细节
 
 - **字符串怎么过边界**：WASM 和宿主之间没有"传字符串"这个原生操作。guest 把字符串的字节放在自己的线性内存里，调 `host_log(ptr, len)` 只传指针和长度；宿主从 guest 导出的 `memory` 里把那段字节读出来再解码。
-- **退出码 0 也是个"错误"**：WASI 命令模块的 `_start` 跑完 `main` 后调 `proc_exit(0)`，wasmtime 会把它以 `I32Exit(0)` 错误的形式返回。宿主里要单独判断：退出码 0 当成功处理。
+- **reactor vs command**：`wasm32-wasip1` + `cdylib` 产出 reactor，入口是 `_initialize` 而不是 `_start`。宿主只需要在实例化后调一次 `_initialize`，不会遇到 command 模块 `proc_exit(0)` 那个"退出码 0 也是错误"的问题。
+- **guest 传入的指针不可信**：`host_log` 对 `ptr + len` 做溢出和越界检查，任何失败都返回 `Err`（guest 触发 trap），而不是 panic 掉宿主进程。
 - **内存小机器构建**：wasmtime + Cranelift 编译很吃内存，`build.sh` 默认 `CARGO_BUILD_JOBS=2`；如果 OOM，用 `CARGO_BUILD_JOBS=1 ./build.sh`。

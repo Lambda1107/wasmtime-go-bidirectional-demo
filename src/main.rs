@@ -1,11 +1,11 @@
-//! Bidirectional wasmtime demo: Rust host <-> Go (TinyGo) WASM guest.
+//! Bidirectional wasmtime demo: Rust host <-> Rust WASM guest.
 //!
 //! Direction 1 (host -> guest): the host calls the guest's exported `add`.
 //! Direction 2 (guest -> host): the guest calls the host's `host_log`
 //!   while `add` runs, passing a (ptr, len) pair into its linear memory.
 
-mod guest;
 mod host;
+mod init;
 
 fn main() -> anyhow::Result<()> {
     let engine = wasmtime::Engine::default();
@@ -26,7 +26,7 @@ fn main() -> anyhow::Result<()> {
     let module = wasmtime::Module::from_file(&engine, wasm_path)?;
     let instance = linker.instantiate(&mut store, &module)?;
 
-    guest::initialize(&instance, &mut store)?;
+    init::initialize(&instance, &mut store)?;
 
     // Direction 1: host -> guest.
     let add = instance.get_typed_func::<(i32, i32), i32>(&mut store, "add")?;

@@ -58,7 +58,7 @@ th{background:#f2f1ec}
 <li><a href="#macro">11. 宏：名字后面带 !</a></li>
 <li><a href="#slice">12. ⭐ 切片、字符串与类型转换（host.rs 核心）</a></li>
 <li><a href="#builder">13. Builder 模式与方法链</a></li>
-<li><a href="#ffi">14. 跨语言边界：Go guest 与 Rust host 的约定</a></li>
+<li><a href="#ffi">14. 跨语言边界：Rust guest 与 Rust host 的约定</a></li>
 <li><a href="#pitfalls">15. Go 开发者特别注意清单</a></li>
 <li><a href="#source">16. 完整源码回顾</a></li>
 <li><a href="#next">17. 动手练习（建议按顺序）</a></li></ol></nav>
@@ -66,7 +66,7 @@ th{background:#f2f1ec}
 <header><h1>从 Go 到 Rust：读懂 wasmtime 双向调用 Demo</h1>
 <p>面向 Go 开发者，逐个拆解本项目 <code>src/*.rs</code> 中出现的全部 Rust 语法点。标 ⭐ 的章节和 ⚠️ 提示是最需要注意的部分。</p></header>
 <section id="overview"><h2>0. 项目全景：它在做什么</h2>
-<p>这是一个 <b>Rust 宿主（host）</b> 通过 <a href="https://wasmtime.dev">wasmtime</a> 运行 <b>TinyGo 编译的 WASM 模块（guest）</b>，并实现双向调用的 demo：</p>
+<p>这是一个 <b>Rust 宿主（host）</b> 通过 <a href="https://wasmtime.dev">wasmtime</a> 运行 <b>Rust 编译的 WASM 模块（guest）</b>，并实现双向调用的 demo：</p>
 <div class="flow">
 <div class="node rust">Rust host<br><small>src/main.rs</small></div>
 <div class="arrows">
@@ -74,14 +74,15 @@ th{background:#f2f1ec}
   <div>◀────── ② <code>host_log(ptr, len)</code></div>
   <div>───── 返回 <code>42</code> ─────▶ 打印</div>
 </div>
-<div class="node go">Go guest (WASM)<br><small>guest/main.go</small></div>
+<div class="node rust">Rust guest (WASM)<br><small>src/lib.rs</small></div>
 </div>
 <table>
 <tr><th>文件</th><th>职责</th><th>涉及的核心 Rust 语法</th></tr>
 <tr><td><code>Cargo.toml</code></td><td>包与依赖声明（≈ go.mod）</td><td>edition、依赖版本</td></tr>
 <tr><td><code>src/main.rs</code></td><td>创建 Engine / Linker / Store，加载 wasm，调用 <code>add</code></td><td><code>mod</code>、<code>?</code>、<code>let mut</code>、借用、泛型 turbofish、宏、builder 链</td></tr>
 <tr><td><code>src/host.rs</code></td><td>注册 WASI 与宿主函数 <code>env.host_log</code></td><td>闭包、生命周期 <code>'_</code>、Option 组合子、切片、<code>as</code> 转换、<code>&amp;str</code></td></tr>
-<tr><td><code>src/guest.rs</code></td><td>执行 guest 初始化（<code>_initialize</code> / <code>_start</code>）</td><td><code>if let</code>、<code>match</code> + 守卫、错误向下转型、重借用 <code>&amp;mut *store</code></td></tr>
+<tr><td><code>src/lib.rs</code></td><td>guest 本体（lib target，编译到 <code>wasm32-wasip1</code>）</td><td><code>#[cfg]</code>、<code>#[no_mangle]</code>、<code>extern "C"</code>、<code>#[link(wasm_import_module = ...)]</code></td></tr>
+<tr><td><code>src/init.rs</code></td><td>宿主侧：调用 guest 的 <code>_initialize</code> 完成初始化</td><td><code>Option</code> 组合子链、<code>ok_or_else</code>、重借用 <code>&amp;mut *store</code></td></tr>
 </table>
 <p>执行顺序：</p>
 <ol>
@@ -89,7 +90,7 @@ th{background:#f2f1ec}
 <li><code>Linker</code>：登记"guest 可以 import 的函数"——WASI 系统调用 + 自定义的 <code>env.host_log</code>。</li>
 <li><code>Store&lt;WasiP1Ctx&gt;</code>：一次运行的全部状态容器，<code>T</code> 是你附带的宿主数据（这里是 WASI 上下文）。</li>
 <li><code>Module::from_file</code> 编译 wasm → <code>linker.instantiate</code> 得到 <code>Instance</code>。</li>
-<li><code>guest::initialize</code>：TinyGo 的 WASI 程序需要先跑 <code>_start</code> 初始化运行时（GC、全局变量等）。</li>
+<li><code>init::initialize</code>：Rust 的 cdylib 是 WASI reactor，先跑一次 <code>_initialize</code> 初始化运行时（全局构造等）。</li>
 <li><code>get_typed_func</code> 拿到 guest 导出的 <code>add</code> 并调用；<code>add</code> 内部又回调宿主 <code>host_log</code>。</li>
 </ol>
 </section>
@@ -126,8 +127,8 @@ anyhow = <span class="s">&quot;1&quot;</span></code></pre></div></div></div>
 <span class="c">// main.go</span>
 <span class="kw">import</span> <span class="s">&quot;example.com/bidemo/host&quot;</span>
 host.<span class="ty">AddToLinker</span>(...)</code></pre></div></div><div><div class="code rust"><div class="ctitle">Rust</div><pre><code><span class="c">// main.rs：必须显式声明子模块！</span>
-<span class="kw">mod</span> guest;   <span class="c">// 编译器去找 src/guest.rs</span>
 <span class="kw">mod</span> host;    <span class="c">// 编译器去找 src/host.rs</span>
+<span class="kw">mod</span> init;    <span class="c">// 编译器去找 src/init.rs</span>
 
 host::add_to_linker(&amp;<span class="kw">mut</span> linker)?;
 
@@ -174,7 +175,7 @@ host::add_to_linker(&amp;<span class="kw">mut</span> linker)?;
 <li><code>fn 名字(参数: 类型) -&gt; 返回类型</code>：类型写在名字<b>后面</b>，和 Go 一样；但参数之间要写 <code>:</code>。</li>
 <li><code>()</code> 叫 <b>unit 类型</b>，只有一个值也写作 <code>()</code>，表示"没有有意义的值"。<code>Result&lt;()&gt;</code> ≈ Go 中只返回 <code>error</code> 的函数。<code>Ok(())</code> ≈ <code>return nil</code>。</li>
 <li><b>Rust 是表达式语言</b>：代码块 <code>{ ... }</code> 的最后一个<b>不带分号</b>的表达式就是块的值。函数体最后的 <code>Ok(())</code> 就是返回值，无需 <code>return</code>。</li>
-<li><code>return</code> 仍然可以用于<b>提前</b>返回，如 <code>guest.rs</code> 里的 <code>_ =&gt; return Err(e),</code>。</li>
+<li><code>return</code> 仍然可以用于<b>提前</b>返回，例如在 <code>match</code> 分支里写 <code>_ =&gt; return Err(e)</code>；本项目用 <code>?</code> 更简洁。</li>
 <li><code>main</code> 可以返回 <code>Result</code>：返回 <code>Err</code> 时，程序以 Debug 格式打印错误并以退出码 1 结束。省去了 Go 里 <code>log.Fatal</code> 的样板。</li>
 </ul>
 <div class="box warn"><b>⚠️ 注意</b> 在最后一个表达式后面误加分号 <code>Ok(());</code> 会把它变成语句，块的值变成 <code>()</code>，于是报错 <i>mismatched types: expected Result, found ()</i>。看到这类错误时先检查末尾分号。</div>
@@ -226,11 +227,14 @@ host::add_to_linker(&amp;<span class="kw">mut</span> linker)?;                <s
 <span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn</span> initialize(instance: &amp;<span class="ty">Instance</span>, store: &amp;<span class="kw">mut</span> <span class="ty">Store</span>&lt;<span class="ty">WasiP1Ctx</span>&gt;) -&gt; ...</code></pre></div></div></div>
 <div class="box note"><b>📌 说明</b> 函数签名本身就是文档：<code>initialize</code> 只读 <code>instance</code>，但会修改 <code>store</code>（运行 wasm 会改变 store 中的状态）。调用者在调用处也必须写出 <code>&amp;mut</code>，一眼就能看出副作用。</div>
 
-<h3>4.3 ⚠️ 重借用 <code>&amp;mut *store</code>（guest.rs）</h3>
-<div class="code rust"><div class="ctitle">guest.rs</div><pre><code><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn</span> initialize(instance: &amp;<span class="ty">Instance</span>, store: &amp;<span class="kw">mut</span> <span class="ty">Store</span>&lt;<span class="ty">WasiP1Ctx</span>&gt;) -&gt; ... {
-    <span class="kw">if</span> <span class="kw">let</span> <span class="kw">Some</span>(init) = instance.get_export(&amp;<span class="kw">mut</span> *store, <span class="s">&quot;_initialize&quot;</span>) {
-        init.into_func().unwrap().call(&amp;<span class="kw">mut</span> *store, &amp;[], &amp;<span class="kw">mut</span> [])?;
-    } ...</code></pre></div>
+<h3>4.3 ⚠️ 重借用 <code>&amp;mut *store</code>（init.rs）</h3>
+<div class="code rust"><div class="ctitle">init.rs</div><pre><code><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn</span> initialize(instance: &amp;<span class="ty">Instance</span>, store: &amp;<span class="kw">mut</span> <span class="ty">Store</span>&lt;<span class="ty">WasiP1Ctx</span>&gt;) -&gt; ... {
+    <span class="kw">let</span> init = instance
+        .get_export(&amp;<span class="kw">mut</span> *store, <span class="s">&quot;_initialize&quot;</span>)
+        .ok_or_else(|| anyhow::<span class="mac">anyhow!</span>(<span class="s">&quot;guest does not export `_initialize`&quot;</span>))?
+        .into_func()
+        .ok_or_else(|| anyhow::<span class="mac">anyhow!</span>(<span class="s">&quot;guest export `_initialize` is not a function&quot;</span>))?;
+    init.call(&amp;<span class="kw">mut</span> *store, &amp;[], &amp;<span class="kw">mut</span> [])?;</code></pre></div>
 <p>为什么不直接写 <code>instance.get_export(store, ...)</code>？</p>
 <ul>
 <li><code>store</code> 的类型已经是 <code>&amp;mut Store</code>。<code>&amp;mut T</code> <b>不是 Copy</b>，按值传递就会被 move 走。</li>
@@ -282,34 +286,24 @@ instance, <span class="kw">err</span> := linker.<span class="ty">Instantiate</sp
 <tr><td><code>anyhow::Error</code></td><td>≈ <code>error</code> 接口：可装任何错误类型</td></tr>
 <tr><td><code>anyhow::anyhow!("guest did not export memory")</code></td><td>≈ <code>errors.New(...)</code> / <code>fmt.Errorf(...)</code></td></tr>
 <tr><td><code>.context("loading module")?</code>（本项目没用）</td><td>≈ <code>fmt.Errorf("loading module: %w", err)</code></td></tr>
-<tr><td><code>e.downcast_ref::&lt;I32Exit&gt;()</code></td><td>≈ <code>errors.As(err, &amp;exitErr)</code></td></tr>
+<tr><td><code>e.downcast_ref::&lt;T&gt;()</code></td><td>≈ <code>errors.As(err, &amp;x)</code></td></tr>
 </table>
 <div class="box note"><b>📌 说明</b> 应用程序常用 <code>anyhow</code>；写库时更常用 <code>thiserror</code> 定义具体的错误枚举，让调用方能精确匹配。</div>
 
-<h3>5.4 错误向下转型（guest.rs）</h3>
-<div class="cmp"><div><div class="code go"><div class="ctitle">Go</div><pre><code><span class="kw">err</span> := start.<span class="ty">Call</span>(store)
-<span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> {
-    <span class="kw">var</span> exit *wasi.<span class="ty">I32Exit</span>
-    <span class="kw">if</span> errors.<span class="ty">As</span>(<span class="kw">err</span>, &amp;exit) &amp;&amp; exit.<span class="ty">Code</span> == <span class="n">0</span> {
-        <span class="c">// 正常退出，忽略</span>
-    } <span class="kw">else</span> {
-        <span class="kw">return</span> <span class="kw">err</span>
-    }
-}</code></pre></div></div><div><div class="code rust"><div class="ctitle">Rust</div><pre><code><span class="kw">match</span> start.into_func().unwrap().call(&amp;<span class="kw">mut</span> *store, &amp;[], &amp;<span class="kw">mut</span> []) {
-    <span class="kw">Ok</span>(()) =&gt; {}
-    <span class="kw">Err</span>(e) =&gt; <span class="kw">match</span> e.downcast_ref::&lt;wasmtime_wasi::<span class="ty">I32Exit</span>&gt;() {
-        <span class="kw">Some</span>(exit) <span class="kw">if</span> exit.<span class="n">0</span> == <span class="n">0</span> =&gt; {}
-        _ =&gt; <span class="kw">return</span> <span class="kw">Err</span>(e),
-    },
-}</code></pre></div></div></div>
-<p>背景：TinyGo 编译的 WASI <b>command</b> 模块在 <code>_start</code> 结束时会调用 <code>proc_exit(0)</code>，wasmtime 把它表现为一个 <code>I32Exit(0)</code> 错误。代码把"退出码 0"视为初始化成功，其他错误原样返回。</p>
+<h3>5.4 reactor：不再需要 I32Exit 处理（init.rs）</h3>
+<p>旧版 guest 是 WASI <b>command</b> 模块：<code>_start</code> 跑完 <code>main</code> 后会调 <code>proc_exit(0)</code>，wasmtime 把它表现为 <code>I32Exit(0)</code> 错误，宿主必须用 <code>downcast_ref</code> 把"退出码 0"当成成功（≈ Go 的 <code>errors.As</code>）。</p>
+<p>Rust 的 <code>cdylib</code> 产出 <b>reactor</b>：入口是 <code>_initialize</code>，正常返回 <code>Ok</code>，不存在 <code>proc_exit</code>。所以 <code>init.rs</code> 里只剩 <code>ok_or_else</code> + <code>?</code> 的组合子链（见 4.3）。<code>e.downcast_ref::&lt;T&gt;()</code> 仍然值得记住：它返回 <code>Option&lt;&amp;T&gt;</code>，用于在 <code>anyhow::Error</code> 里找回具体错误类型，≈ Go 的 <code>errors.As</code>。</p>
 
 <h3>5.5 ⚠️ unwrap() = 可能 panic</h3>
-<div class="code rust"><pre><code>init.into_func().unwrap()</code></pre></div>
+<div class="code rust"><pre><code><span class="c">// 不推荐：guest 导出缺失或类型不对时直接 panic</span>
+instance.get_export(&amp;<span class="kw">mut</span> *store, <span class="s">&quot;_initialize&quot;</span>).unwrap().into_func().unwrap()
+
+<span class="c">// init.rs 的写法：把 None 变成 Err，由调用方处理</span>
+.ok_or_else(|| anyhow::<span class="mac">anyhow!</span>(<span class="s">&quot;guest does not export `_initialize`&quot;</span>))?</code></pre></div>
 <ul>
 <li><code>get_export</code> 返回 <code>Option&lt;Extern&gt;</code>；<code>Extern</code> 是枚举（Func / Memory / Global / Table…），<code>into_func()</code> 返回 <code>Option&lt;Func&gt;</code>。</li>
-<li><code>.unwrap()</code>：<code>Some(v)</code> 取 <code>v</code>，<code>None</code> 则 <b>panic</b>。如果 guest 恰好导出了一个叫 <code>_start</code> 的非函数，程序会崩溃。</li>
-<li>生产代码更推荐 <code>.ok_or_else(|| anyhow!("..."))?</code> 或 <code>.expect("说明为何不可能失败")</code>。</li>
+<li><code>.unwrap()</code>：<code>Some(v)</code> 取 <code>v</code>，<code>None</code> 则 <b>panic</b>。宿主里 panic 会直接终止进程，而不是让 guest trap。</li>
+<li><code>init.rs</code> 用 <code>.ok_or_else(|| anyhow!(...))?</code> 把两种情况都变成可读的错误。</li>
 </ul>
 <div class="box tip"><b>💡 Go 对照</b> Rust 的 <code>panic!</code> ≈ Go 的 <code>panic</code>：用于"程序 bug"，不是常规错误流。常规错误走 <code>Result</code>。</div>
 </section>
@@ -322,12 +316,12 @@ instance, <span class="kw">err</span> := linker.<span class="ty">Instantiate</sp
 <h3>6.1 if let：只关心一种情况的 match</h3>
 <div class="cmp"><div><div class="code go"><div class="ctitle">Go</div><pre><code><span class="kw">if</span> init := instance.<span class="ty">GetExport</span>(<span class="s">&quot;_initialize&quot;</span>); init != <span class="kw">nil</span> {
     ...
-} <span class="kw">else</span> <span class="kw">if</span> start := instance.<span class="ty">GetExport</span>(<span class="s">&quot;_start&quot;</span>); start != <span class="kw">nil</span> {
+} <span class="kw">else</span> {
     ...
 }</code></pre></div></div><div><div class="code rust"><div class="ctitle">Rust</div><pre><code><span class="kw">if</span> <span class="kw">let</span> <span class="kw">Some</span>(init) = instance.get_export(&amp;<span class="kw">mut</span> *store, <span class="s">&quot;_initialize&quot;</span>) {
-    ...
-} <span class="kw">else</span> <span class="kw">if</span> <span class="kw">let</span> <span class="kw">Some</span>(start) = instance.get_export(&amp;<span class="kw">mut</span> *store, <span class="s">&quot;_start&quot;</span>) {
-    ...
+    <span class="c">// 匹配上 Some，init 绑定到 Extern</span>
+} <span class="kw">else</span> {
+    <span class="c">// None：没有这个导出</span>
 }</code></pre></div></div></div>
 <p><code>if let 模式 = 表达式</code>：如果能匹配上模式，就把里面的值绑定到变量 <code>init</code> 上并执行块。<code>init</code> 的作用域只在这个块内——和 Go 的 <code>if x := ...; cond</code> 很像。</p>
 
@@ -358,29 +352,27 @@ mem, ok := ext.(*<span class="ty">Memory</span>)
     .ok_or_else(|| anyhow::<span class="mac">anyhow!</span>(<span class="s">&quot;guest did not export memory&quot;</span>))?;</code></pre></div></div></div>
 </section>
 <section id="match"><h2>7. match：增强版 switch</h2>
-<div class="code rust"><div class="ctitle">guest.rs</div><pre><code><span class="kw">match</span> start.into_func().unwrap().call(&amp;<span class="kw">mut</span> *store, &amp;[], &amp;<span class="kw">mut</span> []) {
-    <span class="kw">Ok</span>(()) =&gt; {}                                      <span class="c">// ① 匹配 Ok 且内部是 ()，什么都不做</span>
-    <span class="kw">Err</span>(e) =&gt; <span class="kw">match</span> e.downcast_ref::&lt;<span class="ty">I32Exit</span>&gt;() {     <span class="c">// ② 匹配 Err，把错误绑定到 e；嵌套 match</span>
-        <span class="kw">Some</span>(exit) <span class="kw">if</span> exit.<span class="n">0</span> == <span class="n">0</span> =&gt; {}               <span class="c">// ③ 模式 + 守卫（guard）</span>
-        _ =&gt; <span class="kw">return</span> <span class="kw">Err</span>(e),                           <span class="c">// ④ 通配符：其他所有情况</span>
-    },
+<div class="code rust"><div class="ctitle">match 的典型形态（init.rs 用组合子链达到同样效果）</div><pre><code><span class="kw">match</span> instance.get_export(&amp;<span class="kw">mut</span> *store, <span class="s">&quot;_initialize&quot;</span>) {
+    <span class="kw">Some</span>(<span class="ty">Extern</span>::<span class="ty">Func</span>(f)) =&gt; f.call(&amp;<span class="kw">mut</span> *store, &amp;[], &amp;<span class="kw">mut</span> [])?,   <span class="c">// ① 解构枚举 + 绑定</span>
+    <span class="kw">Some</span>(_other) =&gt; <span class="mac">bail!</span>(<span class="s">&quot;_initialize is not a function&quot;</span>),          <span class="c">// ② 其余 Some</span>
+    <span class="kw">None</span> =&gt; <span class="mac">bail!</span>(<span class="s">&quot;guest does not export _initialize&quot;</span>),           <span class="c">// ③ 穷尽所有分支</span>
 }</code></pre></div>
 <ul>
 <li><b>穷尽性检查</b>：<code>match</code> 必须覆盖所有可能，否则编译失败。Go 的 <code>switch</code> 漏写 case 不会报错。</li>
-<li><b>解构</b>：<code>Err(e)</code> 一边判断变体一边把内部值取出来；不需要 Go 的类型断言 <code>v, ok := x.(T)</code>。</li>
-<li><b>守卫</b>：<code>Some(exit) if exit.0 == 0</code>——模式匹配成功<b>且</b>条件成立才进入该分支。</li>
+<li><b>解构</b>：<code>Some(Extern::Func(f))</code> 一边判断变体一边把内部值取出来；不需要 Go 的类型断言 <code>v, ok := x.(T)</code>。</li>
+<li><b>守卫</b>：模式后面可以加 <code>if</code> 条件，例如 <code>Some(n) if n &gt; 0 =&gt; ...</code>——模式匹配成功<b>且</b>条件成立才进入该分支。</li>
 <li><code>_</code> 匹配任何东西且不绑定，≈ <code>default:</code>。</li>
 <li><code>{}</code> 是空块，值为 <code>()</code>。每个分支用 <code>,</code> 分隔（分支是块时逗号可省）。</li>
 <li>没有 fallthrough，每个分支互斥。</li>
 <li><code>match</code> 本身是表达式，可以赋值：<code>let x = match ... { ... };</code></li>
 </ul>
 <h3>7.1 元组结构体与 <code>.0</code></h3>
-<div class="code rust"><pre><code><span class="c">// wasmtime-wasi 源码中的定义：</span>
-<span class="kw">pub</span> <span class="kw">struct</span> <span class="ty">I32Exit</span>(<span class="kw">pub</span> <span class="ty">i32</span>);   <span class="c">// 元组结构体：字段没有名字，按位置访问</span>
+<div class="code rust"><pre><code><span class="c">// 元组结构体：字段没有名字，按位置访问</span>
+<span class="kw">struct</span> <span class="ty">Port</span>(<span class="ty">u16</span>);
 
-exit.<span class="n">0</span>   <span class="c">// 取第 0 个字段，即退出码</span></code></pre></div>
-<div class="box tip"><b>💡 Go 对照</b> Go 里会写成 <code>type I32Exit struct { Code int32 }</code>。Rust 的元组结构体常用于"给一个值套上新类型"（newtype 模式），类似 Go 的 <code>type I32Exit int32</code>，但更严格。</div>
-<div class="box note"><b>📌 说明</b> 细节：<code>e.downcast_ref</code> 返回的 <code>Option&lt;&amp;I32Exit&gt;</code> 借用了 <code>e</code>，而 <code>_ =&gt; return Err(e)</code> 分支又把 <code>e</code> move 走。能编译是因为借用检查器（NLL，非词法生命周期）知道该分支之后不再使用那个借用。若在 move 之后还试图读取 <code>exit</code>，才会报借用冲突。</div>
+<span class="kw">let</span> p = <span class="ty">Port</span>(<span class="n">8080</span>);
+p.<span class="n">0</span>   <span class="c">// 取第 0 个字段</span></code></pre></div>
+<div class="box tip"><b>💡 Go 对照</b> Go 里会写成 <code>type Port struct { Value uint16 }</code>。Rust 的元组结构体常用于"给一个值套上新类型"（newtype 模式），类似 Go 的 <code>type Port uint16</code>，但更严格。</div>
 </section>
 <section id="closure"><h2>8. 闭包与生命周期 '_</h2>
 <h3>8.1 基本语法</h3>
@@ -443,7 +435,6 @@ anyhow::<span class="ty">Result</span>&lt;()&gt;          <span class="c">// = R
 <li>泛型语法 <code>&lt;T&gt;</code> 对应 Go 1.18+ 的 <code>[T any]</code>。</li>
 <li><b>turbofish</b> <code>::&lt;...&gt;</code>：在<b>调用</b>泛型函数时显式指定类型参数。之所以需要 <code>::</code>，是为了避免和小于号 <code>&lt;</code> 产生解析歧义。Go 对应写法是 <code>GetTypedFunc[Params, Results](...)</code>。</li>
 <li>这里必须写：编译器无法从参数推断出 wasm 函数的签名。<code>(i32, i32)</code> 表示参数、<code>i32</code> 表示返回值；wasmtime 会在运行时检查它与 wasm 导出的真实签名一致，否则返回 <code>Err</code>。</li>
-<li><code>downcast_ref::&lt;wasmtime_wasi::I32Exit&gt;()</code> 也是 turbofish。</li>
 <li>也可以改写为类型标注：<code>let add: TypedFunc&lt;(i32, i32), i32&gt; = instance.get_typed_func(...)?;</code></li>
 </ul>
 <h3>9.1 元组</h3>
@@ -537,7 +528,7 @@ anyhow::<span class="ty">Result</span>&lt;()&gt;          <span class="c">// = R
 <h3>12.4 数组与切片字面量</h3>
 <div class="code rust"><pre><code>.args(&amp;[<span class="s">&quot;demo.wasm&quot;</span>])      <span class="c">// [&quot;demo.wasm&quot;] 是数组 [&amp;str; 1]，&amp;[..; 1] 自动强转为切片 &amp;[&amp;str]</span>
 .call(&amp;<span class="kw">mut</span> *store, &amp;[], &amp;<span class="kw">mut</span> [])  <span class="c">// 空参数切片 &amp;[Val]、空结果切片 &amp;mut [Val]</span></code></pre></div>
-<p><code>Func::call</code> 是"动态类型"的调用方式：参数和结果都用 <code>Val</code> 枚举切片传递；<code>_start</code>/<code>_initialize</code> 没有参数和返回值，所以传两个空切片。对比 <code>get_typed_func</code> 是静态类型版本，更快且更安全。</p>
+<p><code>Func::call</code> 是"动态类型"的调用方式：参数和结果都用 <code>Val</code> 枚举切片传递；<code>_initialize</code> 没有参数和返回值，所以传两个空切片。对比 <code>get_typed_func</code> 是静态类型版本，更快且更安全。</p>
 </section>
 <section id="builder"><h2>13. Builder 模式与方法链</h2>
 <div class="code rust"><div class="ctitle">main.rs</div><pre><code><span class="kw">let</span> wasi: wasmtime_wasi::preview1::<span class="ty">WasiP1Ctx</span> = wasmtime_wasi::<span class="ty">WasiCtxBuilder</span>::new()
@@ -553,62 +544,51 @@ anyhow::<span class="ty">Result</span>&lt;()&gt;          <span class="c">// = R
 <div class="box tip"><b>💡 Go 对照</b> Go 中常见的 functional options（<code>New(WithArgs(...), WithStdout())</code>）在 Rust 中通常写成 builder。注意方法签名中的 <code>self</code> / <code>&amp;self</code> / <code>&amp;mut self</code> 分别对应：消费接收者（move）/ 只读 / 可写，比 Go 的值接收者/指针接收者区分更细。</div>
 <div class="box warn"><b>⚠️ 注意</b> 如果把 builder 拆成多行：<code>let b = WasiCtxBuilder::new().args(..);</code> 会报错 <i>temporary value dropped while borrowed</i>，因为 <code>b</code> 是指向已销毁临时值的 <code>&amp;mut</code>。正确做法：<code>let mut b = WasiCtxBuilder::new(); b.args(..); b.inherit_stdout(); let wasi = b.build_p1();</code></div>
 </section>
-<section id="ffi"><h2>14. 跨语言边界：Go guest 与 Rust host 的约定</h2>
-<div class="code go"><div class="ctitle">guest/main.go</div><pre><code><span class="kw">package</span> main
-
-<span class="kw">import</span> (
-	<span class="s">&quot;fmt&quot;</span>
-	<span class="s">&quot;unsafe&quot;</span>
-)
-
-<span class="c">//go:wasmimport env host_log</span>
-<span class="kw">func</span> hostLog(ptr <span class="ty">uint32</span>, len <span class="ty">uint32</span>)
-
-<span class="c">// log sends a message to the host via the imported host_log function.</span>
-<span class="c">// The string bytes live in the guest&#x27;s linear memory; the host reads</span>
-<span class="c">// them back using the (ptr, len) pair.</span>
-<span class="kw">func</span> log(msg <span class="ty">string</span>) {
-	b := []<span class="ty">byte</span>(msg)
-	<span class="kw">if</span> len(b) == <span class="n">0</span> {
-		<span class="kw">return</span>
-	}
-	hostLog(<span class="ty">uint32</span>(<span class="ty">uintptr</span>(unsafe.<span class="ty">Pointer</span>(&amp;b[<span class="n">0</span>]))), <span class="ty">uint32</span>(len(b)))
+<section id="ffi"><h2>14. 跨语言边界：Rust guest 与 Rust host 的约定</h2>
+<div class="code rust"><div class="ctitle">src/lib.rs（guest，wasm32 部分）</div><pre><code><span class="c">// 导入宿主函数：模块名 env + 函数名 host_log</span>
+<span class="c">// #[link(wasm_import_module = &quot;env&quot;)]</span>
+<span class="kw">unsafe extern</span> <span class="s">&quot;C&quot;</span> {
+    <span class="kw">fn</span> host_log(ptr: *<span class="kw">const</span> <span class="ty">u8</span>, len: <span class="ty">u32</span>);
 }
 
-<span class="c">//export add</span>
-<span class="kw">func</span> add(a, b <span class="ty">int32</span>) <span class="ty">int32</span> {
-	log(<span class="s">&quot;[guest called hostlog] add called&quot;</span>)
-	fmt.<span class="ty">Println</span>(<span class="s">&quot;[guest called fmt.Print]&quot;</span>)
-	<span class="kw">return</span> a + b
+<span class="kw">fn</span> log(msg: &amp;<span class="ty">str</span>) {
+    <span class="c">// 字符串字节在 guest 的线性内存里；宿主用 (ptr, len) 读回</span>
+    <span class="kw">unsafe</span> { host_log(msg.as_ptr(), msg.len() <span class="kw">as</span> <span class="ty">u32</span>) }
 }
 
-<span class="kw">func</span> main() {}</code></pre></div>
+<span class="c">// 导出给宿主调用</span>
+<span class="c">// #[no_mangle]</span>
+<span class="kw">pub extern</span> <span class="s">&quot;C&quot;</span> <span class="kw">fn</span> add(a: <span class="ty">i32</span>, b: <span class="ty">i32</span>) -&gt; <span class="ty">i32</span> {
+    log(<span class="s">&quot;add called&quot;</span>);
+    <span class="mac">println!</span>(<span class="s">&quot;[guest stdout] add called&quot;</span>);
+    a + b
+}</code></pre></div>
 <table>
-<tr><th>Go guest</th><th>Rust host</th><th>说明</th></tr>
-<tr><td><code>//go:wasmimport env host_log</code><br><code>func hostLog(ptr uint32, len uint32)</code></td><td><code>linker.func_wrap("env", "host_log", |caller, ptr: u32, len: u32| ...)</code></td><td>模块名 + 函数名必须一致；wasm 层没有无符号类型，两端都是 <code>i32</code>，Go 和 Rust 都按 <code>u32</code> 解释</td></tr>
-<tr><td><code>//export add</code><br><code>func add(a, b int32) int32</code></td><td><code>get_typed_func::&lt;(i32, i32), i32&gt;(.., "add")</code></td><td>签名必须一致，否则 <code>get_typed_func</code> 返回 Err</td></tr>
-<tr><td><code>unsafe.Pointer(&amp;b[0])</code></td><td><code>memory.data(&amp;caller).get(start..end)</code></td><td>guest 的"指针"只是线性内存里的偏移量；host 必须做边界检查</td></tr>
-<tr><td><code>func main() {}</code></td><td><code>guest::initialize</code> 调用 <code>_start</code></td><td>TinyGo 的 <code>-target=wasi</code> 产出 command 模块，必须先跑 <code>_start</code> 初始化运行时</td></tr>
+<tr><th>Rust guest</th><th>Rust host</th><th>说明</th></tr>
+<tr><td><code>#[link(wasm_import_module = "env")]</code><br><code>fn host_log(ptr: *const u8, len: u32)</code></td><td><code>linker.func_wrap("env", "host_log", |caller, ptr: u32, len: u32| ...)</code></td><td>模块名 + 函数名必须一致；wasm 层没有无符号类型，两端都是 <code>i32</code>，Rust 用 <code>u32</code> 解释</td></tr>
+<tr><td><code>#[no_mangle]</code><br><code>pub extern "C" fn add(a: i32, b: i32) -&gt; i32</code></td><td><code>get_typed_func::&lt;(i32, i32), i32&gt;(.., "add")</code></td><td>签名必须一致，否则 <code>get_typed_func</code> 返回 Err</td></tr>
+<tr><td><code>msg.as_ptr()</code></td><td><code>memory.data(&amp;caller).get(start..end)</code></td><td>guest 的"指针"只是线性内存里的偏移量；host 必须做边界检查</td></tr>
+<tr><td><code>_initialize</code>（reactor 导出）</td><td><code>init::initialize</code> 调用 <code>_initialize</code></td><td><code>cdylib</code> 产出 reactor，没有 <code>_start</code> / <code>proc_exit</code></td></tr>
 </table>
-<div class="box note"><b>📌 说明</b> Go 侧的 <code>b</code> 在 <code>hostLog</code> 返回前一直存活（作为局部变量被引用），所以宿主读取时内存有效。若 guest 是多线程或带移动式 GC，就需要更谨慎的内存约定。</div>
+<div class="box note"><b>📌 说明</b> <code>log</code> 收到的 <code>msg</code> 是 <code>&amp;'static str</code>（字符串字面量），在 <code>host_log</code> 返回前一直有效。若传的是堆上的 <code>String</code>，调用期间同样有效（<code>as_ptr()</code> 借用它），但不能在调用前 drop。</div>
 </section>
 <section id="pitfalls"><h2>15. Go 开发者特别注意清单</h2>
 <table class="pit">
 <tr><th>#</th><th>Go 的习惯</th><th>Rust 的现实</th><th>本项目位置</th></tr>
 <tr><td>1</td><td>新文件自动属于包</td><td>必须 <code>mod xxx;</code> 声明</td><td>main.rs:7-8</td></tr>
-<tr><td>2</td><td>大写导出</td><td><code>pub</code> / <code>pub(crate)</code> 关键字</td><td>host.rs:4, guest.rs:4</td></tr>
+<tr><td>2</td><td>大写导出</td><td><code>pub</code> / <code>pub(crate)</code> 关键字</td><td>host.rs:4, init.rs:6</td></tr>
 <tr><td>3</td><td>变量默认可变</td><td>默认不可变，需要 <code>let mut</code></td><td>main.rs:13, 23</td></tr>
 <tr><td>4</td><td>指针随便复制共享</td><td><code>&amp;mut</code> 独占；赋值即 move</td><td>main.rs:23 (wasi 被 move)</td></tr>
-<tr><td>5</td><td>指针传多少次都行</td><td>传给泛型参数时需 <code>&amp;mut *x</code> 重借用</td><td>guest.rs:7-10</td></tr>
+<tr><td>5</td><td>指针传多少次都行</td><td>传给泛型参数时需 <code>&amp;mut *x</code> 重借用</td><td>init.rs:6-14</td></tr>
 <tr><td>6</td><td><code>if err != nil { return err }</code></td><td><code>?</code></td><td>到处都是</td></tr>
-<tr><td>7</td><td><code>nil</code></td><td><code>Option</code>：<code>Some</code>/<code>None</code></td><td>guest.rs:7, host.rs:14-16</td></tr>
-<tr><td>8</td><td><code>errors.As</code></td><td><code>downcast_ref::&lt;T&gt;()</code></td><td>guest.rs:12</td></tr>
-<tr><td>9</td><td>switch 不强制穷尽</td><td>match 必须穷尽，可解构、可加守卫</td><td>guest.rs:10-16</td></tr>
+<tr><td>7</td><td><code>nil</code></td><td><code>Option</code>：<code>Some</code>/<code>None</code></td><td>init.rs:6, host.rs:14-16</td></tr>
+<tr><td>8</td><td><code>errors.As</code></td><td><code>downcast_ref::&lt;T&gt;()</code>（需要时用它找回具体错误类型；当前 reactor 不需要）</td><td>—</td></tr>
+<tr><td>9</td><td>switch 不强制穷尽</td><td>match 必须穷尽，可解构、可加守卫</td><td>第 7 节</td></tr>
 <tr><td>10</td><td>最后要写 return</td><td>末尾表达式（无分号）即返回值</td><td><code>Ok(())</code></td></tr>
 <tr><td>11</td><td><code>%v</code> 打印一切</td><td><code>{}</code> 需 Display，<code>{:?}</code> 需 Debug</td><td>println!</td></tr>
 <tr><td>12</td><td>GC 管对象存活</td><td>生命周期 <code>'a</code>/<code>'_</code>，借用不能比数据活得久</td><td>host.rs:14, 19-31</td></tr>
 <tr><td>13</td><td><code>string(b)</code> 拷贝且不校验</td><td><code>from_utf8</code> 零拷贝但校验；<code>&amp;str</code> vs <code>String</code></td><td>host.rs:31</td></tr>
-<tr><td>14</td><td>—</td><td><code>as</code> 数值转换静默截断；<code>&amp;x[a..b]</code> 越界/unwrap 会 panic，不可信输入用 <code>.get()</code> / <code>checked_add</code></td><td>host.rs:21-30, guest.rs:8</td></tr>
+<tr><td>14</td><td>—</td><td><code>as</code> 数值转换静默截断；<code>&amp;x[a..b]</code> 越界/unwrap 会 panic，不可信输入用 <code>.get()</code> / <code>checked_add</code></td><td>host.rs:21-30, init.rs:8</td></tr>
 <tr><td>15</td><td>defer 释放资源</td><td>Drop/RAII，作用域结束自动释放</td><td>main 结束</td></tr>
 <tr><td>16</td><td>接口隐式实现</td><td>trait 显式 <code>impl</code>；<code>impl Trait</code> 参数是泛型</td><td>AsContextMut 等</td></tr>
 <tr><td>17</td><td>类型推断只看右侧</td><td>可根据后续用法反推</td><td>main.rs:13-14</td></tr>
@@ -616,14 +596,14 @@ anyhow::<span class="ty">Result</span>&lt;()&gt;          <span class="c">// = R
 </section>
 <section id="source"><h2>16. 完整源码回顾</h2>
 <p>读完上面各节后，再从头读一遍源码，确认每一行都能理解：</p>
-<div class="code rust"><div class="ctitle">src/main.rs</div><pre><code><span class="c">//! Bidirectional wasmtime demo: Rust host &lt;-&gt; Go (TinyGo) WASM guest.</span>
+<div class="code rust"><div class="ctitle">src/main.rs</div><pre><code><span class="c">//! Bidirectional wasmtime demo: Rust host &lt;-&gt; Rust WASM guest.</span>
 <span class="c">//!</span>
 <span class="c">//! Direction 1 (host -&gt; guest): the host calls the guest&#x27;s exported `add`.</span>
 <span class="c">//! Direction 2 (guest -&gt; host): the guest calls the host&#x27;s `host_log`</span>
 <span class="c">//!   while `add` runs, passing a (ptr, len) pair into its linear memory.</span>
 
-<span class="kw">mod</span> guest;
 <span class="kw">mod</span> host;
+<span class="kw">mod</span> init;
 
 <span class="kw">fn</span> main() -&gt; anyhow::<span class="ty">Result</span>&lt;()&gt; {
     <span class="kw">let</span> engine = wasmtime::<span class="ty">Engine</span>::default();
@@ -644,7 +624,7 @@ anyhow::<span class="ty">Result</span>&lt;()&gt;          <span class="c">// = R
     <span class="kw">let</span> module = wasmtime::<span class="ty">Module</span>::from_file(&amp;engine, wasm_path)?;
     <span class="kw">let</span> instance = linker.instantiate(&amp;<span class="kw">mut</span> store, &amp;module)?;
 
-    guest::initialize(&amp;instance, &amp;<span class="kw">mut</span> store)?;
+    init::initialize(&amp;instance, &amp;<span class="kw">mut</span> store)?;
 
     <span class="c">// Direction 1: host -&gt; guest.</span>
     <span class="kw">let</span> add = instance.get_typed_func::&lt;(<span class="ty">i32</span>, <span class="ty">i32</span>), <span class="ty">i32</span>&gt;(&amp;<span class="kw">mut</span> store, <span class="s">&quot;add&quot;</span>)?;
@@ -657,7 +637,7 @@ anyhow::<span class="ty">Result</span>&lt;()&gt;          <span class="c">// = R
 <span class="kw">use</span> wasmtime_wasi::preview1::<span class="ty">WasiP1Ctx</span>;
 
 <span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn</span> add_to_linker(linker: &amp;<span class="kw">mut</span> <span class="ty">Linker</span>&lt;<span class="ty">WasiP1Ctx</span>&gt;) -&gt; anyhow::<span class="ty">Result</span>&lt;()&gt; {
-    <span class="c">// WASI preview1 provides the imports used by the TinyGo module.</span>
+    <span class="c">// WASI preview1 provides the imports used by the guest (stdout, etc.).</span>
     wasmtime_wasi::preview1::add_to_linker_sync(linker, |cx| cx)?;
 
     <span class="c">// env.host_log reads a string from the guest&#x27;s linear memory.</span>
@@ -691,33 +671,49 @@ anyhow::<span class="ty">Result</span>&lt;()&gt;          <span class="c">// = R
 
     <span class="kw">Ok</span>(())
 }</code></pre></div>
-<div class="code rust"><div class="ctitle">src/guest.rs</div><pre><code><span class="kw">use</span> wasmtime::{<span class="ty">Instance</span>, <span class="ty">Store</span>};
+<div class="code rust"><div class="ctitle">src/init.rs</div><pre><code><span class="kw">use</span> wasmtime::{<span class="ty">Instance</span>, <span class="ty">Store</span>};
 <span class="kw">use</span> wasmtime_wasi::preview1::<span class="ty">WasiP1Ctx</span>;
 
 <span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn</span> initialize(instance: &amp;<span class="ty">Instance</span>, store: &amp;<span class="kw">mut</span> <span class="ty">Store</span>&lt;<span class="ty">WasiP1Ctx</span>&gt;) -&gt; anyhow::<span class="ty">Result</span>&lt;()&gt; {
-    <span class="c">// A reactor exports _initialize; TinyGo&#x27;s WASI command exports _start.</span>
-    <span class="c">// Treat proc_exit(0) from _start as successful initialization.</span>
-    <span class="kw">if</span> <span class="kw">let</span> <span class="kw">Some</span>(init) = instance.get_export(&amp;<span class="kw">mut</span> *store, <span class="s">&quot;_initialize&quot;</span>) {
-        init.into_func().unwrap().call(&amp;<span class="kw">mut</span> *store, &amp;[], &amp;<span class="kw">mut</span> [])?;
-    } <span class="kw">else</span> <span class="kw">if</span> <span class="kw">let</span> <span class="kw">Some</span>(start) = instance.get_export(&amp;<span class="kw">mut</span> *store, <span class="s">&quot;_start&quot;</span>) {
-        <span class="kw">match</span> start.into_func().unwrap().call(&amp;<span class="kw">mut</span> *store, &amp;[], &amp;<span class="kw">mut</span> []) {
-            <span class="kw">Ok</span>(()) =&gt; {}
-            <span class="kw">Err</span>(e) =&gt; <span class="kw">match</span> e.downcast_ref::&lt;wasmtime_wasi::<span class="ty">I32Exit</span>&gt;() {
-                <span class="kw">Some</span>(exit) <span class="kw">if</span> exit.<span class="n">0</span> == <span class="n">0</span> =&gt; {}
-                _ =&gt; <span class="kw">return</span> <span class="kw">Err</span>(e),
-            },
-        }
-    }
+    <span class="kw">let</span> init = instance
+        .get_export(&amp;<span class="kw">mut</span> *store, <span class="s">&quot;_initialize&quot;</span>)
+        .ok_or_else(|| anyhow::<span class="mac">anyhow!</span>(<span class="s">&quot;guest does not export `_initialize`&quot;</span>))?
+        .into_func()
+        .ok_or_else(|| anyhow::<span class="mac">anyhow!</span>(<span class="s">&quot;guest export `_initialize` is not a function&quot;</span>))?;
+    init.call(&amp;<span class="kw">mut</span> *store, &amp;[], &amp;<span class="kw">mut</span> [])?;
     <span class="kw">Ok</span>(())
+}</code></pre></div>
+<div class="code rust"><div class="ctitle">src/lib.rs（guest，仅 wasm32）</div><pre><code><span class="c">//! WASM guest：导出 add / _initialize，导入 env.host_log。</span>
+
+#[cfg(target_family = &quot;wasm&quot;)]
+#[link(wasm_import_module = &quot;env&quot;)]
+<span class="kw">unsafe extern</span> <span class="s">&quot;C&quot;</span> {
+    <span class="kw">fn</span> host_log(ptr: *<span class="kw">const</span> <span class="ty">u8</span>, len: <span class="ty">u32</span>);
+}
+
+#[cfg(target_family = &quot;wasm&quot;)]
+<span class="kw">fn</span> log(msg: &amp;<span class="ty">str</span>) {
+    <span class="kw">if</span> msg.is_empty() {
+        <span class="kw">return</span>;
+    }
+    <span class="kw">unsafe</span> { host_log(msg.as_ptr(), msg.len() <span class="kw">as</span> <span class="ty">u32</span>) }
+}
+
+#[cfg(target_family = &quot;wasm&quot;)]
+#[no_mangle]
+<span class="kw">pub extern</span> <span class="s">&quot;C&quot;</span> <span class="kw">fn</span> add(a: <span class="ty">i32</span>, b: <span class="ty">i32</span>) -&gt; <span class="ty">i32</span> {
+    log(<span class="s">&quot;add called&quot;</span>);
+    <span class="mac">println!</span>(<span class="s">&quot;[guest stdout] add called&quot;</span>);
+    a + b
 }</code></pre></div>
 </section>
 <section id="next"><h2>17. 动手练习（建议按顺序）</h2>
 <ol>
 <li><b>体验 move</b>：在 <code>main.rs</code> 的 <code>Store::new(&amp;engine, wasi)</code> 之后加一行 <code>let _ = &amp;wasi;</code>，阅读编译错误。</li>
-<li><b>体验重借用</b>：把 <code>guest.rs</code> 里的 <code>&amp;mut *store</code> 改成 <code>store</code>，看编译器怎么说。</li>
+<li><b>体验重借用</b>：把 <code>init.rs</code> 里的 <code>&amp;mut *store</code> 改成 <code>store</code>，看编译器怎么说。</li>
 <li><b>体验末尾分号</b>：把 <code>main</code> 最后的 <code>Ok(())</code> 改成 <code>Ok(());</code>。</li>
 <li><b>体验 panic vs trap</b>：在 host.rs 的 <code>let data = ...;</code> 之后临时加一行 <code>let len = len + 10_000_000;</code> 运行，看到的是 <code>Err</code>（退出码 1）；再把 <code>data.get(start..end).ok_or_else(...)?</code> 换回 <code>&amp;data[start..end]</code>，看到的是 panic（退出码 101）。体会完记得改回。</li>
-<li><b>消除 unwrap</b>：把 guest.rs 中的 <code>.unwrap()</code> 改为 <code>.ok_or_else(|| anyhow::anyhow!("_start is not a function"))?</code>。</li>
+<li><b>观察 target 差异</b>：分别执行 <code>cargo build --lib</code>（宿主目标）和 <code>cargo build --lib --profile guest --target wasm32-wasip1</code>；再用 <code>wasm-opt --print guest/demo.wasm</code> 查看导出（<code>add</code>、<code>_initialize</code>、<code>memory</code>）和导入（<code>env.host_log</code> 与 WASI）。</li>
 <li><b>自定义宿主状态</b>：定义 <code>struct HostState { wasi: WasiP1Ctx, log_count: u32 }</code>，把 <code>Store&lt;WasiP1Ctx&gt;</code> 改为 <code>Store&lt;HostState&gt;</code>，闭包改为 <code>|s| &amp;mut s.wasi</code>，并在 <code>host_log</code> 中用 <code>caller.data_mut().log_count += 1</code> 计数，最后在 main 里通过 <code>store.data()</code> 打印。这会让你同时练到结构体、泛型参数传播和借用。</li>
 <li><b>加错误上下文</b>：<code>use anyhow::Context;</code> 后给 <code>Module::from_file(...)</code> 加 <code>.with_context(|| format!("loading {wasm_path}"))?</code>。</li>
 </ol>

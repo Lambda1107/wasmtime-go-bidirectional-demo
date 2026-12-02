@@ -1,9 +1,23 @@
 [package]
-name = "bidemo-host"
+name = "bidemo"
 version = "0.1.0"
 edition = "2021"
 
-[dependencies]
+# The lib target is the WASM guest. It is only meaningful for wasm32; when
+# the host build compiles it, all items are cfg'd out and the cdylib is empty.
+[lib]
+crate-type = ["cdylib"]
+
+# The guest must not pull the host runtime into a wasm build.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 wasmtime = "30"
 wasmtime-wasi = "30"
 anyhow = "1"
+
+# Built with: cargo build --lib --target wasm32-wasip1 --profile guest
+[profile.guest]
+inherits = "release"
+panic = "abort"
+lto = true
+opt-level = "s"
+strip = true

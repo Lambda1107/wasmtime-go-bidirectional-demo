@@ -2,7 +2,7 @@ use wasmtime::{Caller, Linker};
 use wasmtime_wasi::preview1::WasiP1Ctx;
 
 pub(crate) fn add_to_linker(linker: &mut Linker<WasiP1Ctx>) -> anyhow::Result<()> {
-    // WASI preview1 provides the imports used by the TinyGo module.
+    // WASI preview1 provides the imports used by the guest (stdout, etc.).
     wasmtime_wasi::preview1::add_to_linker_sync(linker, |cx| cx)?;
 
     // env.host_log reads a string from the guest's linear memory.
