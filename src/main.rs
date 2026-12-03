@@ -22,8 +22,14 @@ fn main() -> anyhow::Result<()> {
         .build_p1();
     let mut store = wasmtime::Store::new(&engine, wasi);
 
-    let wasm_path = concat!(env!("CARGO_MANIFEST_DIR"), "/guest/demo.wasm");
-    let module = wasmtime::Module::from_file(&engine, wasm_path)?;
+    // Cargo builds one target per invocation: `cargo guest` builds this
+    // package's wasm lib, then `cargo run` starts the host.
+    let wasm_path = match std::env::var_os("BIDEMO_WASM") {
+        Some(path) => std::path::PathBuf::from(path),
+        None => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/wasm32-wasip1/guest/bidemo.wasm"),
+    };
+    let module = wasmtime::Module::from_file(&engine, &wasm_path)?;
     let instance = linker.instantiate(&mut store, &module)?;
 
     init::initialize(&instance, &mut store)?;

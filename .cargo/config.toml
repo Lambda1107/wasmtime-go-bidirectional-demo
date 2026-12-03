@@ -1,0 +1,4 @@
+[alias]
+# Build the WASM guest crate. Cargo builds one target per invocation, so the
+# host is a separate `cargo run` (or `cargo build`).
+guest = "build --lib --profile guest --target wasm32-wasip1"

@@ -468,12 +468,15 @@ anyhow::<span class="ty">Result</span>&lt;()&gt;          <span class="c">// = R
 <tr><td><code>println!("... {s}")</code></td><td>host.rs / main.rs</td><td>格式化打印并换行</td><td><code>fmt.Println</code> / <code>fmt.Printf</code></td></tr>
 <tr><td><code>anyhow::anyhow!("...")</code></td><td>host.rs</td><td>构造 <code>anyhow::Error</code></td><td><code>errors.New</code> / <code>fmt.Errorf</code></td></tr>
 <tr><td><code>env!("CARGO_MANIFEST_DIR")</code></td><td>main.rs</td><td><b>编译期</b>读取环境变量（Cargo 自动设置为 Cargo.toml 所在目录）</td><td>无；近似 <code>-ldflags -X</code></td></tr>
-<tr><td><code>concat!(a, b)</code></td><td>main.rs</td><td><b>编译期</b>拼接字面量，结果是 <code>&amp;'static str</code></td><td>常量字符串 <code>+</code></td></tr>
 </table>
-<div class="code rust"><div class="ctitle">main.rs</div><pre><code><span class="kw">let</span> wasm_path = <span class="mac">concat!</span>(<span class="mac">env!</span>(<span class="s">&quot;CARGO_MANIFEST_DIR&quot;</span>), <span class="s">&quot;/guest/demo.wasm&quot;</span>);
-<span class="c">// 编译后等价于 &quot;/Users/.../wasmtime-go-bidirectional-demo/guest/demo.wasm&quot;</span>
+<div class="code rust"><div class="ctitle">main.rs</div><pre><code><span class="kw">let</span> wasm_path = <span class="kw">match</span> std::env::var_os(<span class="s">&quot;BIDEMO_WASM&quot;</span>) {
+    <span class="kw">Some</span>(path) =&gt; std::path::<span class="ty">PathBuf</span>::from(path),
+    <span class="kw">None</span> =&gt; std::path::<span class="ty">Path</span>::new(<span class="mac">env!</span>(<span class="s">&quot;CARGO_MANIFEST_DIR&quot;</span>))
+        .join(<span class="s">&quot;target/wasm32-wasip1/guest/bidemo.wasm&quot;</span>),
+};
+<span class="c">// 编译后等价于 &quot;/Users/.../wasmtime-go-bidirectional-demo/target/.../bidemo.wasm&quot;</span>
 <span class="c">// 好处：无论在哪个目录下执行 cargo run 都能找到 wasm</span>
-<span class="c">// 代价：路径被写死进二进制，把可执行文件拷到别的机器上就找不到了</span></code></pre></div>
+<span class="c">// 代价：默认路径被写死进二进制；可在运行时用 BIDEMO_WASM 覆盖</span></code></pre></div>
 <h3>11.1 格式化字符串</h3>
 <div class="code rust"><pre><code><span class="mac">println!</span>(<span class="s">&quot;[guest -&gt; host] {s}&quot;</span>);                 <span class="c">// 内联捕获变量（Rust 2021 / 1.58+）</span>
 <span class="mac">println!</span>(<span class="s">&quot;[host -&gt; guest] add(40, 2) = {result}&quot;</span>);
@@ -620,8 +623,13 @@ anyhow::<span class="ty">Result</span>&lt;()&gt;          <span class="c">// = R
         .build_p1();
     <span class="kw">let</span> <span class="kw">mut</span> store = wasmtime::<span class="ty">Store</span>::new(&amp;engine, wasi);
 
-    <span class="kw">let</span> wasm_path = <span class="mac">concat!</span>(<span class="mac">env!</span>(<span class="s">&quot;CARGO_MANIFEST_DIR&quot;</span>), <span class="s">&quot;/guest/demo.wasm&quot;</span>);
-    <span class="kw">let</span> module = wasmtime::<span class="ty">Module</span>::from_file(&amp;engine, wasm_path)?;
+    <span class="c">// Cargo builds one target per invocation: `cargo guest` builds the wasm lib.</span>
+    <span class="kw">let</span> wasm_path = <span class="kw">match</span> std::env::var_os(<span class="s">&quot;BIDEMO_WASM&quot;</span>) {
+        <span class="kw">Some</span>(path) =&gt; std::path::<span class="ty">PathBuf</span>::from(path),
+        <span class="kw">None</span> =&gt; std::path::<span class="ty">Path</span>::new(<span class="mac">env!</span>(<span class="s">&quot;CARGO_MANIFEST_DIR&quot;</span>))
+            .join(<span class="s">&quot;target/wasm32-wasip1/guest/bidemo.wasm&quot;</span>),
+    };
+    <span class="kw">let</span> module = wasmtime::<span class="ty">Module</span>::from_file(&amp;engine, &amp;wasm_path)?;
     <span class="kw">let</span> instance = linker.instantiate(&amp;<span class="kw">mut</span> store, &amp;module)?;
 
     init::initialize(&amp;instance, &amp;<span class="kw">mut</span> store)?;
@@ -713,7 +721,7 @@ anyhow::<span class="ty">Result</span>&lt;()&gt;          <span class="c">// = R
 <li><b>体验重借用</b>：把 <code>init.rs</code> 里的 <code>&amp;mut *store</code> 改成 <code>store</code>，看编译器怎么说。</li>
 <li><b>体验末尾分号</b>：把 <code>main</code> 最后的 <code>Ok(())</code> 改成 <code>Ok(());</code>。</li>
 <li><b>体验 panic vs trap</b>：在 host.rs 的 <code>let data = ...;</code> 之后临时加一行 <code>let len = len + 10_000_000;</code> 运行，看到的是 <code>Err</code>（退出码 1）；再把 <code>data.get(start..end).ok_or_else(...)?</code> 换回 <code>&amp;data[start..end]</code>，看到的是 panic（退出码 101）。体会完记得改回。</li>
-<li><b>观察 target 差异</b>：分别执行 <code>cargo build --lib</code>（宿主目标）和 <code>cargo build --lib --profile guest --target wasm32-wasip1</code>；再用 <code>wasm-opt --print guest/demo.wasm</code> 查看导出（<code>add</code>、<code>_initialize</code>、<code>memory</code>）和导入（<code>env.host_log</code> 与 WASI）。</li>
+<li><b>观察 target 差异</b>：分别执行 <code>cargo build --lib</code>（宿主目标）和 <code>cargo guest</code>（wasm 目标）；再用 <code>wasm-opt --print target/wasm32-wasip1/guest/bidemo.wasm</code> 查看导出（<code>add</code>、<code>_initialize</code>、<code>memory</code>）和导入（<code>env.host_log</code> 与 WASI）。</li>
 <li><b>自定义宿主状态</b>：定义 <code>struct HostState { wasi: WasiP1Ctx, log_count: u32 }</code>，把 <code>Store&lt;WasiP1Ctx&gt;</code> 改为 <code>Store&lt;HostState&gt;</code>，闭包改为 <code>|s| &amp;mut s.wasi</code>，并在 <code>host_log</code> 中用 <code>caller.data_mut().log_count += 1</code> 计数，最后在 main 里通过 <code>store.data()</code> 打印。这会让你同时练到结构体、泛型参数传播和借用。</li>
 <li><b>加错误上下文</b>：<code>use anyhow::Context;</code> 后给 <code>Module::from_file(...)</code> 加 <code>.with_context(|| format!("loading {wasm_path}"))?</code>。</li>
 </ol>
