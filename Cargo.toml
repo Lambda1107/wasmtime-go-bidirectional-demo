@@ -21,3 +21,8 @@ panic = "abort"
 lto = true
 opt-level = "s"
 strip = true
+
+# `rust_analyzer` is enabled only by rust-analyzer (see .zed/settings.json)
+# so the wasm guest is analyzed in the editor without affecting real builds.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(rust_analyzer)'] }
